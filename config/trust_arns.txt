@@ -1,0 +1,6 @@
+# 通知をスキップする IAM ARN（前方一致・部分一致で判定）
+# 1行1エントリ。# で始まる行はコメントとして無視されます。
+#
+# 例（ロール名のプレフィックスで指定するとセッション名に依らずマッチします）:
+# arn:aws:sts::123456789012:assumed-role/TerraformExecutionRole/
+# arn:aws:sts::123456789012:assumed-role/GitHubActionsRole/

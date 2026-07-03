@@ -1,108 +1,116 @@
 import boto3
 import json
+import logging
 import os
-import sys
 import datetime
-import pprint
 from datetime import timedelta
+from urllib.request import urlopen
 
-qname1 = os.environ['Lookup_Queue_Name']
-qname2 = os.environ['slack_Queue_Name']
-qname3 = os.environ['Lookup_Queue_DL_Name']
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
 
-sqs_client = boto3.client('sqs')
+LOOKUP_QUEUE_DL_NAME = os.environ['Lookup_Queue_DL_Name']
+SLACK_QUEUE_NAME = os.environ['slack_Queue_Name']
+GITHUB_RAW_BASE_URL = os.environ.get('GitHubRawBaseUrl', '').rstrip('/')
+
 sqs = boto3.resource('sqs')
-ctclient = boto3.client('cloudtrail')
-queue1 = sqs.get_queue_by_name(QueueName=qname1)
-queue2 = sqs.get_queue_by_name(QueueName=qname2)
-queue3 = sqs.get_queue_by_name(QueueName=qname3)
-excluder = os.environ['exclude_resouce_type']
-trustarn = os.environ['Trust_arn']
-trustarry = trustarn.split(',')
-print(trustarry)
+ct_client = boto3.client('cloudtrail')
+slack_queue = sqs.get_queue_by_name(QueueName=SLACK_QUEUE_NAME)
+dl_queue = sqs.get_queue_by_name(QueueName=LOOKUP_QUEUE_DL_NAME)
 
-def lambda_handler(event, context):
-    while True:
-        msg_list = queue1.receive_messages()
-        if msg_list:
-            for message in msg_list:
-                cbody = json.loads(message.body)
-                ctime = cbody['configurationItem']['configurationItemCaptureTime']
-                cresouce = cbody['configurationItem']['resourceType']
-                if excluder in cresouce:
-                    print('[INFO]: Skipping operation because it is a exclude resouce type')
-                    message.delete()
-                    continue    
-                cdt = datetime.datetime.strptime(ctime, '%Y-%m-%dT%H:%M:%S.%fZ')
-                tdt = cdt - timedelta(seconds=300)
-                ourl = cbody['s3url']
+_config_cache: dict[str, list[str]] = {}
 
-                # lookup CloudTrail event
-                ctevt = ctclient.lookup_events(
-                    LookupAttributes=[
-                        {
-                            'AttributeKey': 'ResourceType',
-                            'AttributeValue': cresouce
-                        },
-                    ],
-                    StartTime=tdt,
-                    EndTime=cdt,
-                    MaxResults=100
+
+def _fetch_config_lines(path):
+    """GitHub からファイルを取得してキャッシュを更新する。失敗時はキャッシュを返す。"""
+    if not GITHUB_RAW_BASE_URL:
+        return _config_cache.get(path, [])
+    url = f"{GITHUB_RAW_BASE_URL}/{path}"
+    try:
+        with urlopen(url, timeout=5) as resp:
+            lines = [
+                line.strip()
+                for line in resp.read().decode('utf-8').splitlines()
+                if line.strip() and not line.startswith('#')
+            ]
+        if lines != _config_cache.get(path):
+            logger.info("Config updated from %s: %d entries", url, len(lines))
+            _config_cache[path] = lines
+        return _config_cache[path]
+    except Exception as e:
+        cached = _config_cache.get(path, [])
+        logger.warning("Failed to fetch %s, using %d cached entries: %s", url, len(cached), e)
+        return cached
+
+
+def lambda_handler(event: dict, context) -> dict:
+    trust_arns = _fetch_config_lines('config/trust_arns.txt')
+    exclude_resource_types = _fetch_config_lines('config/exclude_resource_types.txt')
+    logger.info("trust_arns=%d, exclude_resource_types=%d", len(trust_arns), len(exclude_resource_types))
+
+    failed_message_ids = []
+
+    for record in event['Records']:
+        message_id = record['messageId']
+        try:
+            cbody = json.loads(record['body'])
+            ctime = cbody['configurationItem']['configurationItemCaptureTime']
+            resource_type = cbody['configurationItem']['resourceType']
+
+            if any(t in resource_type for t in exclude_resource_types):
+                logger.info("Skipping excluded resource type: %s", resource_type)
+                continue
+
+            cdt = datetime.datetime.strptime(ctime, '%Y-%m-%dT%H:%M:%S.%fZ')
+            tdt = cdt - timedelta(seconds=300)
+            ourl = cbody['s3url']
+
+            ct_evt = ct_client.lookup_events(
+                LookupAttributes=[
+                    {'AttributeKey': 'ResourceType', 'AttributeValue': resource_type}
+                ],
+                StartTime=tdt,
+                EndTime=cdt,
+                MaxResults=100,
+            )
+
+            if not ct_evt['Events']:
+                logger.info("Lookup result empty, sending to DL queue: %s", cbody)
+                dl_queue.send_message(
+                    MessageBody=json.dumps(cbody),
+                    MessageGroupId='config-stream-dispatcher',
                 )
+                continue
 
-                # check lookup-event result
-                if ctevt['Events']:
-                    for evt in ctevt['Events']:
-                        print('[INFO] start Events Parse: ', evt)
-                        evtid = evt['EventId']
-                        evtname = evt['EventName']
-                        
-                        # get resources list
-                        evtrlist = []
-                        for evtrsrc in evt['Resources']:
-                            evtrname = evtrsrc['ResourceName']
-                            evtrlist.append(evtrname)
+            for evt in ct_evt['Events']:
+                logger.info("Processing event: %s", evt)
+                evt_id = evt['EventId']
+                evt_name = evt['EventName']
+                evt_resource_list = [r['ResourceName'] for r in evt.get('Resources', [])]
 
-                        # check exist arn
-                        t = json.loads(evt['CloudTrailEvent'])['userIdentity']
-                        if 'arn' not in t:
-                            print('[INFO]: arn is not exist ! skip to next event: ', t)
-                            message.delete()
-                            continue
-    
-                        evtarn = json.loads(evt['CloudTrailEvent'])['userIdentity']['arn']
-    
-                        # Skip if arn is in the list of "trastarn" 
-                        for tarn in trustarry:
-                            print('[DEBUG]: evtarn is ', evtarn)
-                            print('[DEBUG]: tarn is ', tarn)
-                            if evtarn in tarn:
-                                print('[INFO]: Skipping operation because it is a trusted arn')
-                                message.delete()
-                                continue
-                        
-                        # generate send queue message
-                        ctdata = {
-                            'EventId': evtid,
-                            'EventName': evtname,
-                            'ResourceName': evtrlist,
-                            'arn': evtarn,
-                            'ConfigStream URL': ourl
-                        } 
-                        ctjson = json.dumps(ctdata)
+                user_identity = json.loads(evt['CloudTrailEvent'])['userIdentity']
+                if 'arn' not in user_identity:
+                    logger.info("arn not found in userIdentity, skipping: %s", user_identity)
+                    continue
 
-                        # send sqs
-                        ret = queue2.send_message(MessageBody=ctjson)
-                        print('[INFO] Send to Slack_SQS return: ', ret)
-                        print('[INFO] Send to Slack_SQS message: ', ctdata)
-                        message.delete()
-                else:
-                    print('[INFO] The lookup-event result was empty. Send to Lookup_SQS_DL: ', cbody)
-                    message.delete()
-                    cjson = json.dumps(cbody)
-                    # resend sqs
-                    ret = queue3.send_message(MessageBody=cjson,MessageGroupId='config-stream-dispatcher')
-                    print('[INFO] Send to Lookup_SQS_DL status:', ret)
+                evt_arn = user_identity['arn']
 
-        else:   
-            break
+                if any(tarn in evt_arn for tarn in trust_arns):
+                    logger.info("Skipping trusted arn: %s", evt_arn)
+                    continue
+
+                ct_data = {
+                    'EventId': evt_id,
+                    'EventName': evt_name,
+                    'ResourceName': evt_resource_list,
+                    'arn': evt_arn,
+                    'ConfigStream URL': ourl,
+                }
+                slack_queue.send_message(MessageBody=json.dumps(ct_data))
+                logger.info("Sent to Slack queue: %s", ct_data)
+
+        except Exception as e:
+            logger.error("Failed to process message %s: %s", message_id, e)
+            failed_message_ids.append({"itemIdentifier": message_id})
+
+    return {"batchItemFailures": failed_message_ids}

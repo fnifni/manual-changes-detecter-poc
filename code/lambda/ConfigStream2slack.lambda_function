@@ -2,83 +2,82 @@ import boto3
 import json
 import logging
 import os
-import pprint
-
-from base64 import b64decode
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
 
 HOOK_URL = os.environ['WebHookUrl']
 SLACK_CHANNEL = os.environ['slackChannel']
-qname = os.environ['slack_Queue_Name']
-ctregion = os.environ['CloudTrailRegion']
+CT_REGION = os.environ['CloudTrailRegion']
 
-sqs = boto3.resource('sqs')
-queue = sqs.get_queue_by_name(QueueName=qname)
-
+cw_client = boto3.client('cloudwatch')
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
-def lambda_handler(event, context):
-    while True:
-        msg_list = queue.receive_messages()
-        print(msg_list)
-        if msg_list:
-            for message in msg_list:
-                
-                json_dict = json.loads(message.body)
-                print(json_dict)
-                evtid = json_dict['EventId']
-                evtidurl = ('https://' + ctregion + '.console.aws.amazon.com/cloudtrail/home?region=' + ctregion + '#/events?EventId=' + evtid)
-                evtname = json_dict['EventName']
-                evtrname = '\n'.join(json_dict['ResourceName'])
-                evtarn = json_dict['arn']
-                evturl = json_dict['ConfigStream URL']
 
-                # create send slack message
-                sendmsg = {
-                    "attachments": [
-                        {
-                            "color": "#36a64f",
-                            "author_name": "ユーザー操作警察",
-                            "title": "AWS環境に人為的な変更が行われました",
-                            "title_link": evturl,
-                            "fields": [
-                                {
-                                    "title": "Action",
-                                    "value": evtname,
-                                    "short": "true"
-                                },
-                                {
-                                    "title": "ResourceName",
-                                    "value": evtrname,
-                                    "short": "true"
-                                },
-                                {
-                                    "title": "arn",
-                                    "value": evtarn,
-                                    "short": "false"
-                                },
-                                {
-                                    "title": "EventID",
-                                    "value": evtidurl,
-                                    "short": "false"
-                                }
-                            ]
-                        }
-                    ]
-                }
-                req = Request(HOOK_URL, data=json.dumps(sendmsg).encode("utf-8"))
-                try:
-                    response = urlopen(req)
-                    response.read()
-                    logger.info("[INFO] Message posted to %s", SLACK_CHANNEL)
-                    message.delete()
-                    
-                except HTTPError as e:
-                    logger.error("Request failed: %d %s", e.code, e.reason)
-                except URLError as e:
-                    logger.error("Server connection failed: %s", e.reason)
-        else:
-            break
-            
+def lambda_handler(event: dict, context) -> dict:
+    failed_message_ids = []
+
+    for record in event['Records']:
+        message_id = record['messageId']
+        try:
+            json_dict = json.loads(record['body'])
+
+            evt_id = json_dict['EventId']
+            evt_id_url = (
+                f"https://{CT_REGION}.console.aws.amazon.com/cloudtrail/home"
+                f"?region={CT_REGION}#/events?EventId={evt_id}"
+            )
+            evt_name = json_dict['EventName']
+            evt_resource_name = '\n'.join(json_dict['ResourceName'])
+            evt_arn = json_dict['arn']
+            evt_url = json_dict['ConfigStream URL']
+
+            sendmsg = {
+                "attachments": [
+                    {
+                        "color": "#36a64f",
+                        "author_name": "ユーザー操作警察",
+                        "title": "AWS環境に人為的な変更が行われました",
+                        "title_link": evt_url,
+                        "fields": [
+                            {"title": "Action", "value": evt_name, "short": "true"},
+                            {"title": "ResourceName", "value": evt_resource_name, "short": "true"},
+                            {"title": "arn", "value": evt_arn, "short": "false"},
+                            {"title": "EventID", "value": evt_id_url, "short": "false"},
+                        ],
+                    }
+                ]
+            }
+
+            req = Request(HOOK_URL, data=json.dumps(sendmsg).encode("utf-8"))
+            response = urlopen(req)
+            response.read()
+            logger.info(json.dumps({
+                "status": "notified",
+                "arn": evt_arn,
+                "event_name": evt_name,
+            }, separators=(',', ':')))
+            try:
+                cw_client.put_metric_data(
+                    Namespace='ManualChangesDetector',
+                    MetricData=[{
+                        'MetricName': 'ChangesCount',
+                        'Dimensions': [{'Name': 'UserArn', 'Value': evt_arn}],
+                        'Value': 1,
+                        'Unit': 'Count',
+                    }]
+                )
+            except Exception as cw_err:
+                logger.warning("Failed to put CloudWatch metric: %s", cw_err)
+
+        except HTTPError as e:
+            logger.error("Request failed: %d %s", e.code, e.reason)
+            failed_message_ids.append({"itemIdentifier": message_id})
+        except URLError as e:
+            logger.error("Server connection failed: %s", e.reason)
+            failed_message_ids.append({"itemIdentifier": message_id})
+        except Exception as e:
+            logger.error("Unexpected error processing message %s: %s", message_id, e)
+            failed_message_ids.append({"itemIdentifier": message_id})
+
+    return {"batchItemFailures": failed_message_ids}

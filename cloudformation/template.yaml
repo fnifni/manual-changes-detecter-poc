@@ -1,0 +1,953 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  manual-changes-detecter-poc - AWS Config ストリームを監視し、人為的な変更を Slack に通知するシステム
+
+# ==============================================================================
+# Parameters
+# ==============================================================================
+Parameters:
+  ConfigStreamBackupBucketName:
+    Type: String
+    Default: config-stream-backup
+    Description: Config ストリームのバックアップ先 S3 バケット名
+
+  SlackWebhookUrl:
+    Type: String
+    NoEcho: true
+    Description: 'Slack Incoming Webhook URL（例: https://hooks.slack.com/services/xxx/yyy）'
+
+  SlackChannel:
+    Type: String
+    Default: '#general'
+    Description: 通知先 Slack チャンネル名
+
+  CloudTrailRegion:
+    Type: String
+    Description: '参照する CloudTrail のリージョン（例: ap-northeast-1）'
+
+  GitHubRawBaseUrl:
+    Type: String
+    Description: >-
+      フォーク先リポジトリの GitHub raw コンテンツ base URL。
+      例: https://raw.githubusercontent.com/your-org/manual-changes-detecter-poc/main
+      trust_arns.txt / exclude_resource_types.txt の取得に使用します。
+
+  ConfigSnapshotBucketName:
+    Type: String
+    Default: ''
+    Description: >-
+      AWS Config スナップショットの保存先 S3 バケット名（CreateConfigResources=true の場合のみ使用）。
+      既存の Config 管理バケット名を指定してください。
+
+  CreateConfigResources:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: >-
+      AWS Config レコーダーと配信チャンネルを新規作成する場合は true を指定。
+      既存の Config 設定がある場合は false にして、作成される SNS トピックを手動で Config に設定してください。
+
+# ==============================================================================
+# Conditions
+# ==============================================================================
+Conditions:
+  ShouldCreateConfigResources: !Equals [!Ref CreateConfigResources, 'true']
+
+# ==============================================================================
+# Resources
+# ==============================================================================
+Resources:
+
+  # ============================================================================
+  # S3
+  # ============================================================================
+  ConfigStreamBackupBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref ConfigStreamBackupBucketName
+      Tags:
+        - Key: Tool
+          Value: manual-changes-detecter-poc
+
+  # ============================================================================
+  # SNS
+  # ============================================================================
+  ConfigTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: config-topic
+      Tags:
+        - Key: Tool
+          Value: manual-changes-detecter-poc
+
+  # アカウント内のプリンシパルのみアクセスを許可
+  ConfigTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref ConfigTopic
+      PolicyDocument:
+        Version: '2008-10-17'
+        Statement:
+          - Sid: DefaultStatement
+            Effect: Allow
+            Principal:
+              AWS: '*'
+            Action:
+              - SNS:GetTopicAttributes
+              - SNS:SetTopicAttributes
+              - SNS:AddPermission
+              - SNS:RemovePermission
+              - SNS:DeleteTopic
+              - SNS:Subscribe
+              - SNS:ListSubscriptionsByTopic
+              - SNS:Publish
+              - SNS:Receive
+            Resource: !Ref ConfigTopic
+            Condition:
+              StringEquals:
+                AWS:SourceOwner: !Ref AWS::AccountId
+
+  # ============================================================================
+  # SQS
+  # ============================================================================
+
+  # Lookup_SQS_DL.fifo は Lookup_SQS.fifo の DLQ のため先に作成する
+  LookupSQSDL:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: Lookup_SQS_DL.fifo
+      FifoQueue: true
+      ContentBasedDeduplication: true
+      DelaySeconds: 900
+      Tags:
+        - Key: Tool
+          Value: manual-changes-detecter-poc
+
+  LookupSQS:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: Lookup_SQS.fifo
+      FifoQueue: true
+      ContentBasedDeduplication: true
+      DelaySeconds: 900
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt LookupSQSDL.Arn
+        maxReceiveCount: 1000
+      Tags:
+        - Key: Tool
+          Value: manual-changes-detecter-poc
+
+  DispatchSQS:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: Dispatch_SQS
+      Tags:
+        - Key: Tool
+          Value: manual-changes-detecter-poc
+
+  SlackSQS:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: Slack_SQS
+      Tags:
+        - Key: Tool
+          Value: manual-changes-detecter-poc
+
+  # SNS → Dispatch_SQS への SendMessage を許可するポリシー
+  DispatchSQSPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref DispatchSQS
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt DispatchSQS.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref ConfigTopic
+
+  # SNS トピックに Dispatch_SQS をサブスクライブ
+  DispatchSQSSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref ConfigTopic
+      Protocol: sqs
+      Endpoint: !GetAtt DispatchSQS.Arn
+
+  # ============================================================================
+  # IAM ロール
+  # ============================================================================
+
+  ConfigStreamDispatcherRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-ConfigStreamDispatcherRole'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: S3PutConfigStreamBackup
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:ListAllMyBuckets
+                  - s3:HeadBucket
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource: !GetAtt ConfigStreamBackupBucket.Arn
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub '${ConfigStreamBackupBucket.Arn}/*'
+        - PolicyName: SQSDispatch
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueUrl
+                  - sqs:ReceiveMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt DispatchSQS.Arn
+              - Effect: Allow
+                Action:
+                  - sqs:GetQueueUrl
+                  - sqs:SendMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt LookupSQS.Arn
+              - Effect: Allow
+                Action: sqs:ListQueues
+                Resource: '*'
+      Tags:
+        - Key: Tool
+          Value: manual-changes-detecter-poc
+
+  # ConfigStreamLookupper と ConfigStreamLookupperDL は同一ポリシーのため共有
+  ConfigStreamLookupperRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-ConfigStreamLookupperRole'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: CloudTrailLookupEvents
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudtrail:LookupEvents
+                  - cloudtrail:DescribeTrails
+                Resource: '*'
+        - PolicyName: SQSLookupper
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueUrl
+                  - sqs:SendMessage
+                  - sqs:ReceiveMessage
+                  - sqs:GetQueueAttributes
+                Resource:
+                  - !GetAtt LookupSQS.Arn
+                  - !GetAtt LookupSQSDL.Arn
+              - Effect: Allow
+                Action:
+                  - sqs:GetQueueUrl
+                  - sqs:SendMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt SlackSQS.Arn
+              - Effect: Allow
+                Action: sqs:ListQueues
+                Resource: '*'
+      Tags:
+        - Key: Tool
+          Value: manual-changes-detecter-poc
+
+  ConfigStream2slackRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-ConfigStream2slackRole'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SQS2Slack
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueUrl
+                  - sqs:ReceiveMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt SlackSQS.Arn
+              - Effect: Allow
+                Action: sqs:ListQueues
+                Resource: '*'
+        - PolicyName: CloudWatchPutMetrics
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: ManualChangesDetector
+      Tags:
+        - Key: Tool
+          Value: manual-changes-detecter-poc
+
+  # ============================================================================
+  # Lambda 関数
+  # ============================================================================
+
+  ConfigStreamDispatcherFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ConfigStreamDispatcher
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt ConfigStreamDispatcherRole.Arn
+      Timeout: 300
+      Environment:
+        Variables:
+          ConfigStream_backup_backet: !Ref ConfigStreamBackupBucketName
+          backet_region: !Ref AWS::Region
+          dispatch_Queue_Name: !GetAtt LookupSQS.QueueName
+      Code:
+        ZipFile: |
+          import boto3
+          import json
+          import logging
+          import os
+          import datetime
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          BUCKET_NAME = os.environ['ConfigStream_backup_backet']
+          BUCKET_REGION = os.environ['backet_region']
+          DISPATCH_QUEUE_NAME = os.environ['dispatch_Queue_Name']
+
+          s3_client = boto3.client('s3')
+          sqs = boto3.resource('sqs')
+          dispatch_queue = sqs.get_queue_by_name(QueueName=DISPATCH_QUEUE_NAME)
+
+
+          def lambda_handler(event: dict, context) -> dict:
+              failed_message_ids = []
+
+              for record in event['Records']:
+                  message_id = record['messageId']
+                  try:
+                      json_dict = json.loads(record['body'])
+
+                      topic_arn = json_dict['TopicArn']
+                      topic_arn_parts = topic_arn.split(':')
+                      tp_region = topic_arn_parts[3]
+                      tp_aws_num = topic_arn_parts[4]
+                      timestamp = json_dict['Timestamp']
+
+                      ndt = datetime.datetime.strptime(timestamp, '%Y-%m-%dT%H:%M:%S.%fZ')
+                      fname = f"{tp_aws_num}_Config_{tp_region}_ConfigStream_{timestamp}.json"
+                      opath = (
+                          f"AWSLogs/{tp_region}/Config/{tp_region}"
+                          f"/{ndt.year}/{ndt.month}/{ndt.day}/ConfigStream/{fname}"
+                      )
+
+                      cbody = json.loads(json_dict['Message'])
+
+                      s3_client.put_object(
+                          Body=json.dumps(cbody),
+                          Bucket=BUCKET_NAME,
+                          Key=opath,
+                          ContentType='text/plain',
+                      )
+                      logger.info("Backed up to s3://%s/%s", BUCKET_NAME, opath)
+
+                      if 'configurationItem' not in cbody:
+                          logger.info("configurationItem not found, skipping dispatch")
+                          continue
+
+                      ourl = (
+                          f"https://s3.console.aws.amazon.com/s3/object/{BUCKET_NAME}/{opath}"
+                          f"?region={BUCKET_REGION}&tab=overview"
+                      )
+                      cbody['s3url'] = ourl
+
+                      dispatch_queue.send_message(
+                          MessageBody=json.dumps(cbody),
+                          MessageGroupId='config-stream-dispatcher',
+                      )
+                      logger.info("Dispatched to lookup queue")
+
+                  except Exception as e:
+                      logger.error("Failed to process message %s: %s", message_id, e)
+                      failed_message_ids.append({"itemIdentifier": message_id})
+
+              return {"batchItemFailures": failed_message_ids}
+      Tags:
+        - Key: Tool
+          Value: manual-changes-detecter-poc
+
+  ConfigStreamLookupperFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ConfigStreamLookupper
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt ConfigStreamLookupperRole.Arn
+      Timeout: 300
+      Environment:
+        Variables:
+          Lookup_Queue_DL_Name: !GetAtt LookupSQSDL.QueueName
+          slack_Queue_Name: !GetAtt SlackSQS.QueueName
+          GitHubRawBaseUrl: !Ref GitHubRawBaseUrl
+      Code:
+        ZipFile: |
+          import boto3
+          import json
+          import logging
+          import os
+          import datetime
+          from datetime import timedelta
+          from urllib.request import urlopen
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          LOOKUP_QUEUE_DL_NAME = os.environ['Lookup_Queue_DL_Name']
+          SLACK_QUEUE_NAME = os.environ['slack_Queue_Name']
+          GITHUB_RAW_BASE_URL = os.environ.get('GitHubRawBaseUrl', '').rstrip('/')
+
+          sqs = boto3.resource('sqs')
+          ct_client = boto3.client('cloudtrail')
+          slack_queue = sqs.get_queue_by_name(QueueName=SLACK_QUEUE_NAME)
+          dl_queue = sqs.get_queue_by_name(QueueName=LOOKUP_QUEUE_DL_NAME)
+
+          _config_cache = {}
+
+
+          def _fetch_config_lines(path):
+              if not GITHUB_RAW_BASE_URL:
+                  return _config_cache.get(path, [])
+              url = f"{GITHUB_RAW_BASE_URL}/{path}"
+              try:
+                  with urlopen(url, timeout=5) as resp:
+                      lines = [
+                          line.strip()
+                          for line in resp.read().decode('utf-8').splitlines()
+                          if line.strip() and not line.startswith('#')
+                      ]
+                  if lines != _config_cache.get(path):
+                      logger.info("Config updated from %s: %d entries", url, len(lines))
+                      _config_cache[path] = lines
+                  return _config_cache[path]
+              except Exception as e:
+                  cached = _config_cache.get(path, [])
+                  logger.warning("Failed to fetch %s, using %d cached entries: %s", url, len(cached), e)
+                  return cached
+
+
+          def lambda_handler(event: dict, context) -> dict:
+              trust_arns = _fetch_config_lines('config/trust_arns.txt')
+              exclude_resource_types = _fetch_config_lines('config/exclude_resource_types.txt')
+              logger.info("trust_arns=%d, exclude_resource_types=%d", len(trust_arns), len(exclude_resource_types))
+
+              failed_message_ids = []
+
+              for record in event['Records']:
+                  message_id = record['messageId']
+                  try:
+                      cbody = json.loads(record['body'])
+                      ctime = cbody['configurationItem']['configurationItemCaptureTime']
+                      resource_type = cbody['configurationItem']['resourceType']
+
+                      if any(t in resource_type for t in exclude_resource_types):
+                          logger.info("Skipping excluded resource type: %s", resource_type)
+                          continue
+
+                      cdt = datetime.datetime.strptime(ctime, '%Y-%m-%dT%H:%M:%S.%fZ')
+                      tdt = cdt - timedelta(seconds=300)
+                      ourl = cbody['s3url']
+
+                      ct_evt = ct_client.lookup_events(
+                          LookupAttributes=[
+                              {'AttributeKey': 'ResourceType', 'AttributeValue': resource_type}
+                          ],
+                          StartTime=tdt,
+                          EndTime=cdt,
+                          MaxResults=100,
+                      )
+
+                      if not ct_evt['Events']:
+                          logger.info("Lookup result empty, sending to DL queue: %s", cbody)
+                          dl_queue.send_message(
+                              MessageBody=json.dumps(cbody),
+                              MessageGroupId='config-stream-dispatcher',
+                          )
+                          continue
+
+                      for evt in ct_evt['Events']:
+                          logger.info("Processing event: %s", evt)
+                          evt_id = evt['EventId']
+                          evt_name = evt['EventName']
+                          evt_resource_list = [r['ResourceName'] for r in evt.get('Resources', [])]
+
+                          user_identity = json.loads(evt['CloudTrailEvent'])['userIdentity']
+                          if 'arn' not in user_identity:
+                              logger.info("arn not found in userIdentity, skipping: %s", user_identity)
+                              continue
+
+                          evt_arn = user_identity['arn']
+
+                          if any(tarn in evt_arn for tarn in trust_arns):
+                              logger.info("Skipping trusted arn: %s", evt_arn)
+                              continue
+
+                          ct_data = {
+                              'EventId': evt_id,
+                              'EventName': evt_name,
+                              'ResourceName': evt_resource_list,
+                              'arn': evt_arn,
+                              'ConfigStream URL': ourl,
+                          }
+                          slack_queue.send_message(MessageBody=json.dumps(ct_data))
+                          logger.info("Sent to Slack queue: %s", ct_data)
+
+                  except Exception as e:
+                      logger.error("Failed to process message %s: %s", message_id, e)
+                      failed_message_ids.append({"itemIdentifier": message_id})
+
+              return {"batchItemFailures": failed_message_ids}
+      Tags:
+        - Key: Tool
+          Value: manual-changes-detecter-poc
+
+  ConfigStreamLookupperDLFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ConfigStreamLookupperDL
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt ConfigStreamLookupperRole.Arn
+      Timeout: 300
+      Environment:
+        Variables:
+          slack_Queue_Name: !GetAtt SlackSQS.QueueName
+          GitHubRawBaseUrl: !Ref GitHubRawBaseUrl
+      Code:
+        ZipFile: |
+          import boto3
+          import json
+          import logging
+          import os
+          import datetime
+          from datetime import timedelta
+          from urllib.request import urlopen
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          SLACK_QUEUE_NAME = os.environ['slack_Queue_Name']
+          GITHUB_RAW_BASE_URL = os.environ.get('GitHubRawBaseUrl', '').rstrip('/')
+
+          sqs = boto3.resource('sqs')
+          ct_client = boto3.client('cloudtrail')
+          slack_queue = sqs.get_queue_by_name(QueueName=SLACK_QUEUE_NAME)
+
+          _config_cache = {}
+
+
+          def _fetch_config_lines(path):
+              if not GITHUB_RAW_BASE_URL:
+                  return _config_cache.get(path, [])
+              url = f"{GITHUB_RAW_BASE_URL}/{path}"
+              try:
+                  with urlopen(url, timeout=5) as resp:
+                      lines = [
+                          line.strip()
+                          for line in resp.read().decode('utf-8').splitlines()
+                          if line.strip() and not line.startswith('#')
+                      ]
+                  if lines != _config_cache.get(path):
+                      logger.info("Config updated from %s: %d entries", url, len(lines))
+                      _config_cache[path] = lines
+                  return _config_cache[path]
+              except Exception as e:
+                  cached = _config_cache.get(path, [])
+                  logger.warning("Failed to fetch %s, using %d cached entries: %s", url, len(cached), e)
+                  return cached
+
+
+          def lambda_handler(event: dict, context) -> dict:
+              trust_arns = _fetch_config_lines('config/trust_arns.txt')
+              logger.info("trust_arns=%d", len(trust_arns))
+
+              failed_message_ids = []
+
+              for record in event['Records']:
+                  message_id = record['messageId']
+                  try:
+                      cbody = json.loads(record['body'])
+                      ctime = cbody['configurationItem']['configurationItemCaptureTime']
+                      resource_type = cbody['configurationItem']['resourceType']
+                      cdt = datetime.datetime.strptime(ctime, '%Y-%m-%dT%H:%M:%S.%fZ')
+                      tdt = cdt - timedelta(seconds=600)
+                      ourl = cbody['s3url']
+
+                      ct_evt = ct_client.lookup_events(
+                          LookupAttributes=[
+                              {'AttributeKey': 'ResourceType', 'AttributeValue': resource_type}
+                          ],
+                          StartTime=tdt,
+                          EndTime=cdt,
+                          MaxResults=100,
+                      )
+
+                      if not ct_evt['Events']:
+                          logger.warning("Lookup result empty even in DL queue, discarding: %s", cbody)
+                          continue
+
+                      for evt in ct_evt['Events']:
+                          logger.info("Processing event: %s", evt)
+                          evt_id = evt['EventId']
+                          evt_name = evt['EventName']
+                          evt_resource_list = [r['ResourceName'] for r in evt.get('Resources', [])]
+
+                          user_identity = json.loads(evt['CloudTrailEvent'])['userIdentity']
+                          if 'arn' not in user_identity:
+                              logger.info("arn not found in userIdentity, skipping: %s", user_identity)
+                              continue
+
+                          evt_arn = user_identity['arn']
+
+                          if any(tarn in evt_arn for tarn in trust_arns):
+                              logger.info("Skipping trusted arn: %s", evt_arn)
+                              continue
+
+                          ct_data = {
+                              'EventId': evt_id,
+                              'EventName': evt_name,
+                              'ResourceName': evt_resource_list,
+                              'arn': evt_arn,
+                              'ConfigStream URL': ourl,
+                          }
+                          slack_queue.send_message(MessageBody=json.dumps(ct_data))
+                          logger.info("Sent to Slack queue: %s", ct_data)
+
+                  except Exception as e:
+                      logger.error("Failed to process message %s: %s", message_id, e)
+                      failed_message_ids.append({"itemIdentifier": message_id})
+
+              return {"batchItemFailures": failed_message_ids}
+      Tags:
+        - Key: Tool
+          Value: manual-changes-detecter-poc
+
+  ConfigStream2slackFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ConfigStream2slack
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt ConfigStream2slackRole.Arn
+      Timeout: 30
+      Environment:
+        Variables:
+          WebHookUrl: !Ref SlackWebhookUrl
+          slackChannel: !Ref SlackChannel
+          CloudTrailRegion: !Ref CloudTrailRegion
+      Code:
+        ZipFile: |
+          import boto3
+          import json
+          import logging
+          import os
+          from urllib.request import Request, urlopen
+          from urllib.error import URLError, HTTPError
+
+          HOOK_URL = os.environ['WebHookUrl']
+          SLACK_CHANNEL = os.environ['slackChannel']
+          CT_REGION = os.environ['CloudTrailRegion']
+
+          cw_client = boto3.client('cloudwatch')
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+
+          def lambda_handler(event: dict, context) -> dict:
+              failed_message_ids = []
+
+              for record in event['Records']:
+                  message_id = record['messageId']
+                  try:
+                      json_dict = json.loads(record['body'])
+
+                      evt_id = json_dict['EventId']
+                      evt_id_url = (
+                          f"https://{CT_REGION}.console.aws.amazon.com/cloudtrail/home"
+                          f"?region={CT_REGION}#/events?EventId={evt_id}"
+                      )
+                      evt_name = json_dict['EventName']
+                      evt_resource_name = '\n'.join(json_dict['ResourceName'])
+                      evt_arn = json_dict['arn']
+                      evt_url = json_dict['ConfigStream URL']
+
+                      sendmsg = {
+                          "attachments": [
+                              {
+                                  "color": "#36a64f",
+                                  "author_name": "ユーザー操作警察",
+                                  "title": "AWS環境に人為的な変更が行われました",
+                                  "title_link": evt_url,
+                                  "fields": [
+                                      {"title": "Action", "value": evt_name, "short": "true"},
+                                      {"title": "ResourceName", "value": evt_resource_name, "short": "true"},
+                                      {"title": "arn", "value": evt_arn, "short": "false"},
+                                      {"title": "EventID", "value": evt_id_url, "short": "false"},
+                                  ],
+                              }
+                          ]
+                      }
+
+                      req = Request(HOOK_URL, data=json.dumps(sendmsg).encode("utf-8"))
+                      response = urlopen(req)
+                      response.read()
+                      logger.info(json.dumps({
+                          "status": "notified",
+                          "arn": evt_arn,
+                          "event_name": evt_name,
+                      }, separators=(',', ':')))
+                      try:
+                          cw_client.put_metric_data(
+                              Namespace='ManualChangesDetector',
+                              MetricData=[{
+                                  'MetricName': 'ChangesCount',
+                                  'Dimensions': [{'Name': 'UserArn', 'Value': evt_arn}],
+                                  'Value': 1,
+                                  'Unit': 'Count',
+                              }]
+                          )
+                      except Exception as cw_err:
+                          logger.warning("Failed to put CloudWatch metric: %s", cw_err)
+
+                  except HTTPError as e:
+                      logger.error("Request failed: %d %s", e.code, e.reason)
+                      failed_message_ids.append({"itemIdentifier": message_id})
+                  except URLError as e:
+                      logger.error("Server connection failed: %s", e.reason)
+                      failed_message_ids.append({"itemIdentifier": message_id})
+                  except Exception as e:
+                      logger.error("Unexpected error processing message %s: %s", message_id, e)
+                      failed_message_ids.append({"itemIdentifier": message_id})
+
+              return {"batchItemFailures": failed_message_ids}
+      Tags:
+        - Key: Tool
+          Value: manual-changes-detecter-poc
+
+  # ============================================================================
+  # Lambda イベントソースマッピング（SQS → Lambda）
+  # ============================================================================
+  # ※ AWS::Lambda::EventSourceMapping はタグ付け非対応
+
+  DispatchSQSTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt DispatchSQS.Arn
+      FunctionName: !GetAtt ConfigStreamDispatcherFunction.Arn
+      BatchSize: 10
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+
+  LookupSQSTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt LookupSQS.Arn
+      FunctionName: !GetAtt ConfigStreamLookupperFunction.Arn
+      BatchSize: 10
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+
+  LookupSQSDLTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt LookupSQSDL.Arn
+      FunctionName: !GetAtt ConfigStreamLookupperDLFunction.Arn
+      BatchSize: 10
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+
+  SlackSQSTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt SlackSQS.Arn
+      FunctionName: !GetAtt ConfigStream2slackFunction.Arn
+      BatchSize: 10
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+
+  # ============================================================================
+  # AWS Config（CreateConfigResources=true の場合のみ作成）
+  # ============================================================================
+
+  ConfigRole:
+    Type: AWS::IAM::Role
+    Condition: ShouldCreateConfigResources
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-AWSConfigRole'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: config.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSConfigRole
+        - arn:aws:iam::aws:policy/AmazonSNSFullAccess
+      Policies:
+        - PolicyName: ConfigStream2sqs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:GetQueueUrl
+                  - sqs:SendMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:SetQueueAttributes
+                Resource: !GetAtt DispatchSQS.Arn
+              - Effect: Allow
+                Action: sqs:ListQueues
+                Resource: '*'
+      Tags:
+        - Key: Tool
+          Value: manual-changes-detecter-poc
+
+  ConfigRecorder:
+    Type: AWS::Config::ConfigurationRecorder
+    Condition: ShouldCreateConfigResources
+    Properties:
+      Name: default
+      RoleARN: !GetAtt ConfigRole.Arn
+      RecordingGroup:
+        AllSupported: true
+        IncludeGlobalResourceTypes: true
+
+  ConfigDeliveryChannel:
+    Type: AWS::Config::DeliveryChannel
+    Condition: ShouldCreateConfigResources
+    Properties:
+      S3BucketName: !Ref ConfigSnapshotBucketName
+      SnsTopicARN: !Ref ConfigTopic
+
+  # ============================================================================
+  # CloudWatch ダッシュボード
+  # ============================================================================
+  # ※ AWS::CloudWatch::Dashboard はタグ付け非対応
+
+  ManualChangesDetectorDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${AWS::StackName}-ManualChangesDetector'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "log",
+              "x": 0, "y": 0, "width": 24, "height": 8,
+              "properties": {
+                "query": "SOURCE '/aws/lambda/ConfigStream2slack' | fields @timestamp, @message | filter @message like /\"status\":\"notified\"/ | parse @message '\"arn\":\"*\"' as user_arn | parse @message '\"event_name\":\"*\"' as event_name | stats count() as changes by user_arn, event_name | sort changes desc | limit 20",
+                "region": "${AWS::Region}",
+                "title": "ARN 別変更回数",
+                "view": "table"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 8, "width": 24, "height": 8,
+              "properties": {
+                "metrics": [
+                  [{"expression": "SEARCH('{ManualChangesDetector,UserArn}', 'Sum', 3600)", "label": "", "id": "e1"}]
+                ],
+                "view": "timeSeries",
+                "stacked": true,
+                "region": "${AWS::Region}",
+                "title": "ARN 別変更回数の推移（1時間集計）",
+                "yAxis": {"left": {"min": 0, "label": "回数"}},
+                "legend": {"position": "right"}
+              }
+            }
+          ]
+        }
+
+# ==============================================================================
+# Outputs
+# ==============================================================================
+Outputs:
+  ConfigTopicArn:
+    Description: Config 通知先 SNS トピック ARN（CreateConfigResources=false の場合は手動で Config に設定してください）
+    Value: !Ref ConfigTopic
+
+  DispatchSQSUrl:
+    Description: Dispatch SQS URL
+    Value: !Ref DispatchSQS
+
+  LookupSQSUrl:
+    Description: Lookup SQS URL
+    Value: !Ref LookupSQS
+
+  LookupSQSDLUrl:
+    Description: Lookup デッドレターキュー URL
+    Value: !Ref LookupSQSDL
+
+  SlackSQSUrl:
+    Description: Slack 通知 SQS URL
+    Value: !Ref SlackSQS
+
+  ConfigStreamBackupBucketName:
+    Description: Config ストリームバックアップ S3 バケット名
+    Value: !Ref ConfigStreamBackupBucket
+
+  DashboardUrl:
+    Description: CloudWatch モニタリングダッシュボード URL
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${AWS::StackName}-ManualChangesDetector'
