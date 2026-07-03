@@ -1,71 +1,70 @@
 import boto3
 import json
+import logging
 import os
-import sys
 import datetime
-import pprint
-from datetime import timedelta
 
-qname = os.environ['ConfigStream_Queue_Name']
-# qname = 'hello-cdk-2-ConfigStreamQueue3A04D3D0-C4KYQFHLHSMX'
-qname1 = os.environ['dispatch_Queue_Name']
-# qname1 = 'ConfigStreamQueue.fifo'
-bucket_name = os.environ['ConfigStream_backup_backet']
-# bucket_name = 'config-stream-backup'
-backet_region = os.environ['backet_region']
-# backet_region = 'us-west-2'
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+BUCKET_NAME = os.environ['ConfigStream_backup_backet']
+BUCKET_REGION = os.environ['backet_region']
+DISPATCH_QUEUE_NAME = os.environ['dispatch_Queue_Name']
 
 s3_client = boto3.client('s3')
-sqs_client = boto3.client('sqs')
 sqs = boto3.resource('sqs')
-s3 = boto3.resource('s3')
-bucket = s3.Bucket(bucket_name)
-ctclient = boto3.client('cloudtrail')
-queue = sqs.get_queue_by_name(QueueName=qname)
-queue1 = sqs.get_queue_by_name(QueueName=qname1)
+dispatch_queue = sqs.get_queue_by_name(QueueName=DISPATCH_QUEUE_NAME)
 
 
-def lambda_handler(event, context):
-    while True:
-        msg_list = queue.receive_messages()
-        if msg_list:
-            for message in msg_list:
-                json_dict = json.loads(message.body)
+def lambda_handler(event: dict, context) -> dict:
+    failed_message_ids = []
 
-                # create filename object path
-                tpcarn = (json_dict['TopicArn'])
-                tpcarnsp = (tpcarn.split(':'))
-                tpregion = tpcarnsp[3]
-                tpawsnum = tpcarnsp[4]
-                ntime = (json_dict['Timestamp'])
-                fname = tpawsnum + '_Config_' + tpregion + '_ConfigStoream_' + ntime + '.json'
-                ndt = datetime.datetime.strptime(ntime, '%Y-%m-%dT%H:%M:%S.%fZ')
-                nyear = str(ndt.year)
-                nmonth = str(ndt.month)
-                nday = str(ndt.day)
-                opath = 'AWSLogs/' + tpregion + '/Config/' + tpregion + '/' + nyear + '/' + nmonth + '/' + nday + '/ConfigStream/' + fname
+    for record in event['Records']:
+        message_id = record['messageId']
+        try:
+            json_dict = json.loads(record['body'])
 
-                cbody = json.loads(json_dict['Message'])
+            topic_arn = json_dict['TopicArn']
+            topic_arn_parts = topic_arn.split(':')
+            tp_region = topic_arn_parts[3]
+            tp_aws_num = topic_arn_parts[4]
+            timestamp = json_dict['Timestamp']
 
-                # ConfigStream backup to s3
-                ret = s3_client.put_object(Body=json.dumps(cbody),Bucket=bucket_name,Key=opath,ContentType='text/plain')
-                print(ret)
-                
-                # Generate object url
-                ourl = 'https://s3.console.aws.amazon.com/s3/object/' + bucket_name + '/' + opath + '?region=' + backet_region + '&tab=overview'
+            ndt = datetime.datetime.strptime(timestamp, '%Y-%m-%dT%H:%M:%S.%fZ')
+            fname = f"{tp_aws_num}_Config_{tp_region}_ConfigStream_{timestamp}.json"
+            opath = (
+                f"AWSLogs/{tp_region}/Config/{tp_region}"
+                f"/{ndt.year}/{ndt.month}/{ndt.day}/ConfigStream/{fname}"
+            )
 
-                if 'configurationItem' in cbody:
-                    print(cbody)
-                    # add s3url
-                    cbody['s3url'] = ourl
-                    cjson = json.dumps(cbody)
-                    print(cjson)
-                    # send sqs
-                    ret = queue1.send_message(MessageBody=cjson,MessageGroupId='config-stream-dispatcher')
-                    print(ret)
-                else:
-                    print("[INFO]: configurationItem is not exist")
-                    print(cbody)
-            message.delete()
-        else:
-            break
+            cbody = json.loads(json_dict['Message'])
+
+            s3_client.put_object(
+                Body=json.dumps(cbody),
+                Bucket=BUCKET_NAME,
+                Key=opath,
+                ContentType='text/plain',
+            )
+            logger.info("Backed up to s3://%s/%s", BUCKET_NAME, opath)
+
+            if 'configurationItem' not in cbody:
+                logger.info("configurationItem not found, skipping dispatch")
+                continue
+
+            ourl = (
+                f"https://s3.console.aws.amazon.com/s3/object/{BUCKET_NAME}/{opath}"
+                f"?region={BUCKET_REGION}&tab=overview"
+            )
+            cbody['s3url'] = ourl
+
+            dispatch_queue.send_message(
+                MessageBody=json.dumps(cbody),
+                MessageGroupId='config-stream-dispatcher',
+            )
+            logger.info("Dispatched to lookup queue")
+
+        except Exception as e:
+            logger.error("Failed to process message %s: %s", message_id, e)
+            failed_message_ids.append({"itemIdentifier": message_id})
+
+    return {"batchItemFailures": failed_message_ids}
